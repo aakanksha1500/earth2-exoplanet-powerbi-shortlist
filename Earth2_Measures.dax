@@ -1,0 +1,90 @@
+// Find Us a Second Earth: DAX measures and calculated columns
+// Power BI DataViz World Championships 2026, Round 2. Author: Aakanksha
+
+// ---------- Core counts ----------
+Planets = COUNTROWS ( FactPlanet )
+Host Stars = DISTINCTCOUNT ( FactPlanet[StarKey] )
+Planets Judgeable = CALCULATE ( [Planets], FactPlanet[HZStatus] <> "Unknown" )
+Planets In Zone = CALCULATE ( [Planets], FactPlanet[HZStatus] = "In zone" )
+Candidates = CALCULATE ( [Planets], FactPlanet[IsBaselineCandidate] = TRUE () )
+Candidates High Confidence = CALCULATE ( [Candidates], FactPlanet[CandidateConfidence] = "High" )
+Planets Unknown Zone = CALCULATE ( [Planets], FactPlanet[HZStatus] = "Unknown" )
+Unknown Zone Rocky = CALCULATE ( [Planets Unknown Zone], FactPlanet[SizeClass] = "Rocky" )
+
+// ---------- Census ratios ----------
+% Too Hot = DIVIDE ( CALCULATE ( [Planets], FactPlanet[HZStatus] = "Too hot" ), [Planets] )
+% Found By Transit = DIVIDE ( CALCULATE ( [Planets], DimDiscovery[DiscoveryMethod] = "Transit" ), [Planets] )
+% Kepler = DIVIDE ( CALCULATE ( [Planets], DimDiscovery[Mission] IN { "Kepler", "K2" } ), [Planets] )
+% Short Orbit =
+    VAR Known = CALCULATE ( [Planets], NOT ISBLANK ( FactPlanet[OrbitalPeriodDays] ) )
+    VAR Short = CALCULATE ( [Planets], FactPlanet[OrbitalPeriodDays] < 50, NOT ISBLANK ( FactPlanet[OrbitalPeriodDays] ) )
+    RETURN DIVIDE ( Short, Known )
+% of Exoplanets =
+    DIVIDE ( [Planets], CALCULATE ( [Planets], REMOVEFILTERS ( FactPlanet[SizeClass], FactPlanet[Size Order], FactPlanet[Planet Size] ) ) )
+% of Solar System =
+    VAR ThisClass = SELECTEDVALUE ( FactPlanet[SizeClass] )
+    VAR Matches = COUNTROWS ( FILTER ( RefSolarSystem, RefSolarSystem[SizeClass] = ThisClass ) )
+    RETURN COALESCE ( DIVIDE ( Matches, COUNTROWS ( RefSolarSystem ) ), 0 )
+
+// ---------- Virtual-table patterns ----------
+Peak Year =
+    VAR ByYear = ADDCOLUMNS ( VALUES ( FactPlanet[DiscoveryYear] ), "@Planets", [Planets] )
+    RETURN MAXX ( TOPN ( 1, ByYear, [@Planets], DESC ), FactPlanet[DiscoveryYear] )
+Peak Year Planets = MAXX ( ADDCOLUMNS ( VALUES ( FactPlanet[DiscoveryYear] ), "@Planets", [Planets] ), [@Planets] )
+Funnel Count =
+    SWITCH ( SELECTEDVALUE ( 'Funnel Stages'[Order] ),
+        1, [Planets], 2, [Planets Judgeable], 3, [Planets In Zone], 4, [Candidates], 5, [Candidates High Confidence] )
+
+// ---------- Dynamic titles ----------
+Census Headline = FORMAT ( [Planets], "#,0" ) & " worlds found. Only " & [Candidates] & " are the right size in the right place."
+Hero Title =
+    VAR PctHot = CALCULATE ( [% Too Hot], REMOVEFILTERS ( FactPlanet ) )
+    RETURN "Most known worlds are bigger and hotter than Earth: " & FORMAT ( PctHot, "0%" ) & " get too much starlight for liquid water"
+Timeline Title = "Kepler and K2 found " & FORMAT ( [% Kepler], "0%" ) & " of all known planets; " & [Peak Year] & " alone added " & FORMAT ( [Peak Year Planets], "#,0" )
+Funnel Title = "From " & FORMAT ( [Planets], "#,0" ) & " worlds to " & [Candidates] & " candidates, and only " & [Candidates High Confidence] & " we can be sure of"
+Sizes Title =
+    VAR ByClass = ADDCOLUMNS ( CALCULATETABLE ( VALUES ( FactPlanet[SizeClass] ), FactPlanet[SizeClass] <> "Unknown" ), "@n", [Planets] )
+    VAR TopClass = MAXX ( TOPN ( 1, ByClass, [@n], DESC ), FactPlanet[SizeClass] )
+    VAR InSolar = COUNTROWS ( FILTER ( RefSolarSystem, RefSolarSystem[SizeClass] = TopClass ) )
+    RETURN "The most common planet size, " & TopClass & ", " & IF ( InSolar = 0, "does not exist in our solar system", "also exists in ours" )
+
+// ---------- Shortlist scoring (weights from what-if parameters) ----------
+Shortlist Score =
+    VAR WS = [Weight Similarity Value]
+    VAR WC = [Weight Certainty Value]
+    VAR WP = [Weight Proximity Value]
+    VAR Total = WS + WC + WP
+    VAR IsOnePlanet = HASONEVALUE ( FactPlanet[PlanetName] )
+    VAR IsCandidate = SELECTEDVALUE ( FactPlanet[IsBaselineCandidate] ) = TRUE ()
+    RETURN IF ( IsOnePlanet && IsCandidate && Total > 0,
+        DIVIDE ( WS * MAX ( FactPlanet[EarthSimilarity] ) + WC * MAX ( FactPlanet[Certainty Score] ) + WP * MAX ( FactPlanet[Proximity Score] ), Total ) )
+Shortlist Rank =
+    VAR AllCandidates = CALCULATETABLE ( VALUES ( FactPlanet[PlanetName] ), REMOVEFILTERS ( FactPlanet ), FactPlanet[IsBaselineCandidate] = TRUE () )
+    RETURN IF ( NOT ISBLANK ( [Shortlist Score] ), RANKX ( AllCandidates, [Shortlist Score], , DESC, DENSE ) )
+Top Planet =
+    VAR Cands = CALCULATETABLE ( VALUES ( FactPlanet[PlanetName] ), REMOVEFILTERS ( FactPlanet ), FactPlanet[IsBaselineCandidate] = TRUE () )
+    VAR Scored = ADDCOLUMNS ( Cands, "@s", [Shortlist Score] )
+    RETURN MAXX ( TOPN ( 1, Scored, [@s], DESC ), FactPlanet[PlanetName] )
+
+// ---------- Uncertainty ----------
+ES Point = IF ( HASONEVALUE ( FactPlanet[PlanetName] ), MAX ( FactPlanet[EarthSimilarity] ) )
+ES Range Low = IF ( HASONEVALUE ( FactPlanet[PlanetName] ), MAX ( FactPlanet[ES Low] ) )
+ES Range High = IF ( HASONEVALUE ( FactPlanet[PlanetName] ), MAX ( FactPlanet[ES High] ) )
+Distance Ly = IF ( HASONEVALUE ( FactPlanet[PlanetName] ), MAXX ( FactPlanet, RELATED ( DimStar[DistanceLy] ) ) )
+Bar Color = IF ( SELECTEDVALUE ( FactPlanet[Radius Status] ) = "Measured", "#56B4E9", "#7A84A8" )
+
+// ---------- Calculated columns (FactPlanet) ----------
+Radius Status = IF ( FactPlanet[RadiusSource] = "Measured", "Measured", "Not measured" )
+Certainty Score =
+    VAR Base = SWITCH ( FactPlanet[CandidateConfidence], "High", 1, "Medium", 0.6, "Low", 0.3 )
+    RETURN IF ( ISBLANK ( Base ), BLANK (), Base - IF ( FactPlanet[IsControversial], 0.2, 0 ) )
+Proximity Score =
+    VAR D = RELATED ( DimStar[DistanceLy] )
+    RETURN IF ( ISBLANK ( D ), BLANK (), MIN ( 1, MAX ( 0, 1 - LOG10 ( D ) / LOG10 ( 1500 ) ) ) )
+Size Order = SWITCH ( FactPlanet[SizeClass], "Too small", 1, "Rocky", 2, "Super-Earth / mini-Neptune", 3, "Neptune-like", 4, "Gas giant", 5, 6 )
+Planet Size = FactPlanet[SizeClass]   // copy of SizeClass, sorted by Size Order (avoids a circular sort dependency)
+
+// ---------- Calculated table ----------
+Funnel Stages =
+    DATATABLE ( "Stage", STRING, "Order", INTEGER,
+        { { "All planets", 1 }, { "Enough data", 2 }, { "In the zone", 3 }, { "+ rocky-sized", 4 }, { "High confidence", 5 } } )
